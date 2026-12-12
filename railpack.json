@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "steps": {
+    "install": {
+      "commands": [
+        "npm install",
+        "npx playwright install chromium"
+      ]
+    }
+  },
+  "deploy": {
+    "startCommand": "node index.js"
+  }
+}
