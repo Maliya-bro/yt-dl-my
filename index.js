@@ -43,6 +43,22 @@ export async function getRandomCdn() {
   return String(data.cdn).replace(/^https?:\/\//, "").replace(/\/+$/, "");
 }
 
+function getWorkerUrls() {
+  const raw = process.env.WORKER_URLS || "";
+  return raw
+    .split(",")
+    .map((u) => u.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
+function splitIntoChunks(items, numChunks) {
+  const chunks = Array.from({ length: Math.max(1, numChunks) }, () => []);
+  items.forEach((item, idx) => {
+    chunks[idx % chunks.length].push(item);
+  });
+  return chunks.filter((c) => c.length > 0);
+}
+
 async function closeAdTabs(context, workerPages) {
   const allowed = new Set(workerPages);
   for (const p of context.pages()) {
@@ -225,16 +241,9 @@ async function triggerFormatOnPage(page, context, workerPages, videoUrl, formatI
   };
 }
 
-export async function getShortDownloadLinks(videoUrl, options = {}) {
-  const isServerEnv = Boolean(process.env.PORT || process.env.RAILWAY_ENVIRONMENT);
-  const headless =
-    typeof options.headless === "boolean"
-      ? options.headless
-      : isServerEnv || process.env.HEADLESS === "true";
-
-  const maxTabs = Math.max(1, Math.min(7, Number(options.maxTabs) || (isServerEnv ? 2 : 7)));
+async function launchBrowserContext(headless) {
   const executablePath = findLocalChromePath();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-parallel-"));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-"));
 
   const launchOpts = {
     headless,
@@ -262,6 +271,266 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
     } catch {}
   });
 
+  return { context, userDataDir, workerPages };
+}
+
+async function closeBrowserContext(context, userDataDir) {
+  try {
+    await context.close();
+  } catch {}
+  try {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  } catch {}
+}
+
+export async function fetchFormatsMetadata(videoUrl, options = {}) {
+  const isServerEnv = Boolean(process.env.PORT || process.env.RAILWAY_ENVIRONMENT);
+  const headless =
+    typeof options.headless === "boolean"
+      ? options.headless
+      : isServerEnv || process.env.HEADLESS === "true";
+
+  const { context, userDataDir, workerPages } = await launchBrowserContext(headless);
+  try {
+    const firstPage = context.pages()[0] || (await context.newPage());
+    firstPage.setDefaultTimeout(25000);
+    workerPages.push(firstPage);
+    return await submitUrlAndWaitFormats(firstPage, videoUrl);
+  } finally {
+    await closeBrowserContext(context, userDataDir);
+  }
+}
+
+export async function extractSpecificFormatIndices(videoUrl, targetIndices, options = {}) {
+  const isServerEnv = Boolean(process.env.PORT || process.env.RAILWAY_ENVIRONMENT);
+  const headless =
+    typeof options.headless === "boolean"
+      ? options.headless
+      : isServerEnv || process.env.HEADLESS === "true";
+
+  const maxTabs = Math.max(1, Math.min(4, Number(options.maxTabs) || 2));
+  const uniqueIndices = [...new Set(targetIndices)]
+    .map((n) => Number(n))
+    .filter((n) => Number.isInteger(n) && n >= 0);
+
+  if (!uniqueIndices.length) {
+    return { title: "Unknown", duration: "", formats: [] };
+  }
+
+  const { context, userDataDir, workerPages } = await launchBrowserContext(headless);
+  try {
+    const firstPage = context.pages()[0] || (await context.newPage());
+    firstPage.setDefaultTimeout(25000);
+    workerPages.push(firstPage);
+
+    const baseInfo = await submitUrlAndWaitFormats(firstPage, videoUrl);
+    if (!baseInfo.options.length) {
+      throw new Error("Quality options hamu une na.");
+    }
+
+    const validIndices = uniqueIndices.filter((idx) => idx < baseInfo.options.length);
+    const tabsToOpen = Math.min(maxTabs, validIndices.length);
+
+    while (workerPages.length < tabsToOpen) {
+      const p = await context.newPage();
+      p.setDefaultTimeout(25000);
+      workerPages.push(p);
+    }
+
+    await Promise.all(
+      workerPages.slice(1).map((p) => submitUrlAndWaitFormats(p, videoUrl))
+    );
+
+    await closeAdTabs(context, workerPages);
+
+    const resultsMap = new Map();
+
+    for (let startIdx = 0; startIdx < validIndices.length; startIdx += workerPages.length) {
+      const batch = [];
+      for (let t = 0; t < workerPages.length; t++) {
+        const pos = startIdx + t;
+        if (pos >= validIndices.length) break;
+
+        const fmtIdx = validIndices[pos];
+        const opt = baseInfo.options[fmtIdx];
+        const page = workerPages[t];
+
+        if (typeof options.onProgress === "function") {
+          options.onProgress(pos + 1, validIndices.length, opt, t + 1);
+        }
+
+        batch.push(
+          triggerFormatOnPage(page, context, workerPages, videoUrl, fmtIdx).then((res) => {
+            resultsMap.set(fmtIdx, {
+              index: fmtIdx,
+              quality: opt.label,
+              type: opt.kind,
+              url: res.url,
+              error: res.error,
+            });
+          })
+        );
+      }
+      await Promise.all(batch);
+    }
+
+    return {
+      title: baseInfo.title,
+      duration: baseInfo.duration,
+      formats: validIndices.map((idx) => resultsMap.get(idx)),
+    };
+  } finally {
+    await closeBrowserContext(context, userDataDir);
+  }
+}
+
+/**
+ * mediaType: "all" | "audio" | "video"
+ */
+export async function getShortDownloadLinks(videoUrl, options = {}) {
+  const isServerEnv = Boolean(process.env.PORT || process.env.RAILWAY_ENVIRONMENT);
+  const headless =
+    typeof options.headless === "boolean"
+      ? options.headless
+      : isServerEnv || process.env.HEADLESS === "true";
+
+  const mediaType = String(options.mediaType || "all").toLowerCase();
+  const maxTabs = Math.max(1, Math.min(7, Number(options.maxTabs) || (isServerEnv ? 2 : 7)));
+  const workerUrls = Array.isArray(options.workerUrls) ? options.workerUrls : getWorkerUrls();
+  const tabsPerWorker = Math.max(1, Math.min(4, Number(options.tabsPerWorker) || 2));
+
+  // Audio විතරක් නම් 1 tab ඇති; Video විතරක් නම් maxTabs (default 2)
+  const effectiveTabs = mediaType === "audio" ? 1 : maxTabs;
+  const effectiveTabsPerWorker = mediaType === "audio" ? 1 : tabsPerWorker;
+
+  // Multi-server mode: WORKER_URLS තියෙනකොට selected indices ටික workers අතරේ බෙදා දීම
+  if (workerUrls.length > 1) {
+    if (typeof options.onStatus === "function") {
+      options.onStatus(`Fetching metadata & distributing (${mediaType}) across ${workerUrls.length} servers...`);
+    }
+
+    const meta = await fetchFormatsMetadata(videoUrl, { headless: true });
+    if (!meta.options.length) {
+      throw new Error("Quality options hamu une na.");
+    }
+
+    const filteredOptions = meta.options.filter((opt) => {
+      if (mediaType === "audio") return opt.kind === "MP3";
+      if (mediaType === "video") return opt.kind === "MP4";
+      return true;
+    });
+
+    if (!filteredOptions.length) {
+      throw new Error(`No ${mediaType.toUpperCase()} formats found for this video.`);
+    }
+
+    const targetIndices = filteredOptions.map((o) => o.index);
+    const activeWorkersCount = Math.min(workerUrls.length, targetIndices.length);
+    const chunks = splitIntoChunks(targetIndices, activeWorkersCount);
+    const resultsByIndex = new Map();
+    const failedIndices = [];
+    const secret = process.env.WORKER_SECRET || "";
+
+    await Promise.all(
+      chunks.map(async (chunkIndices, i) => {
+        const targetWorkerUrl = workerUrls[i % workerUrls.length];
+        const endpoint = `${targetWorkerUrl}/api/worker/extract`;
+
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(secret ? { "x-worker-secret": secret } : {}),
+            },
+            body: JSON.stringify({
+              url: videoUrl,
+              indices: chunkIndices,
+              maxTabs: effectiveTabsPerWorker,
+            }),
+          });
+
+          if (!resp.ok) {
+            throw new Error(`Worker HTTP ${resp.status}`);
+          }
+
+          const payload = await resp.json();
+          if (!payload?.success || !Array.isArray(payload.formats)) {
+            throw new Error(payload?.error || "Invalid worker response");
+          }
+
+          for (const item of payload.formats) {
+            if (typeof item.index === "number") {
+              resultsByIndex.set(item.index, {
+                quality: item.quality,
+                type: item.type,
+                url: item.url || null,
+                error: item.error || null,
+                worker: targetWorkerUrl,
+              });
+            }
+          }
+
+          for (const idx of chunkIndices) {
+            const existing = resultsByIndex.get(idx);
+            if (!existing || !existing.url) {
+              failedIndices.push(idx);
+            }
+          }
+        } catch (err) {
+          if (typeof options.onStatus === "function") {
+            options.onStatus(`Worker ${targetWorkerUrl} failed (${err.message}), queuing fallback...`);
+          }
+          failedIndices.push(...chunkIndices);
+        }
+      })
+    );
+
+    const missingUnique = [...new Set(failedIndices)].filter((idx) => {
+      const existing = resultsByIndex.get(idx);
+      return !existing || !existing.url;
+    });
+
+    if (missingUnique.length > 0) {
+      if (typeof options.onStatus === "function") {
+        options.onStatus(`Fallback extracting ${missingUnique.length} remaining formats locally...`);
+      }
+      const fallbackData = await extractSpecificFormatIndices(videoUrl, missingUnique, {
+        headless: true,
+        maxTabs: effectiveTabsPerWorker,
+      });
+      for (const item of fallbackData.formats) {
+        resultsByIndex.set(item.index, {
+          quality: item.quality,
+          type: item.type,
+          url: item.url || null,
+          error: item.error || null,
+          worker: "local-fallback",
+        });
+      }
+    }
+
+    const finalFormats = filteredOptions.map((opt) => {
+      return (
+        resultsByIndex.get(opt.index) || {
+          quality: opt.label,
+          type: opt.kind,
+          url: null,
+          error: "Not extracted",
+        }
+      );
+    });
+
+    return {
+      title: meta.title,
+      duration: meta.duration,
+      formats: finalFormats,
+    };
+  }
+
+  // Single-server mode
+  const { context, userDataDir, workerPages } = await launchBrowserContext(headless);
+
   try {
     const firstPage = context.pages()[0] || (await context.newPage());
     firstPage.setDefaultTimeout(25000);
@@ -276,12 +545,22 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
       throw new Error("Quality options hamu une na.");
     }
 
-    const totalFormats = baseInfo.options.length;
-    const tabsToOpen = Math.min(maxTabs, totalFormats);
+    const targetOptions = baseInfo.options.filter((opt) => {
+      if (mediaType === "audio") return opt.kind === "MP3";
+      if (mediaType === "video") return opt.kind === "MP4";
+      return true;
+    });
+
+    if (!targetOptions.length) {
+      throw new Error(`No ${mediaType.toUpperCase()} formats found for this video.`);
+    }
+
+    const totalTargets = targetOptions.length;
+    const tabsToOpen = Math.min(effectiveTabs, totalTargets);
 
     if (typeof options.onStatus === "function") {
       options.onStatus(
-        `Found ${totalFormats} formats. Opening ${tabsToOpen} parallel tabs...`
+        `Found ${totalTargets} ${mediaType} format(s). Opening ${tabsToOpen} parallel tab(s)...`
       );
     }
 
@@ -297,24 +576,24 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
 
     await closeAdTabs(context, workerPages);
 
-    const resultsByIndex = new Array(totalFormats);
+    const resultsByPos = new Array(totalTargets);
 
-    for (let startIdx = 0; startIdx < totalFormats; startIdx += workerPages.length) {
+    for (let startIdx = 0; startIdx < totalTargets; startIdx += workerPages.length) {
       const batch = [];
       for (let t = 0; t < workerPages.length; t++) {
-        const fmtIdx = startIdx + t;
-        if (fmtIdx >= totalFormats) break;
+        const pos = startIdx + t;
+        if (pos >= totalTargets) break;
 
-        const opt = baseInfo.options[fmtIdx];
+        const opt = targetOptions[pos];
         const page = workerPages[t];
 
         if (typeof options.onProgress === "function") {
-          options.onProgress(fmtIdx + 1, totalFormats, opt, t + 1);
+          options.onProgress(pos + 1, totalTargets, opt, t + 1);
         }
 
         batch.push(
-          triggerFormatOnPage(page, context, workerPages, videoUrl, fmtIdx).then((res) => {
-            resultsByIndex[fmtIdx] = {
+          triggerFormatOnPage(page, context, workerPages, videoUrl, opt.index).then((res) => {
+            resultsByPos[pos] = {
               quality: opt.label,
               type: opt.kind,
               url: res.url,
@@ -330,20 +609,105 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
     return {
       title: baseInfo.title,
       duration: baseInfo.duration,
-      formats: resultsByIndex,
+      formats: resultsByPos,
     };
   } finally {
-    try {
-      await context.close();
-    } catch {}
-    try {
-      fs.rmSync(userDataDir, { recursive: true, force: true });
-    } catch {}
+    await closeBrowserContext(context, userDataDir);
+  }
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString("utf8");
+      if (body.length > 1_000_000) {
+        reject(new Error("Payload too large"));
+      }
+    });
+    req.on("end", () => {
+      if (!body) return resolve({});
+      try {
+        resolve(JSON.parse(body));
+      } catch (err) {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+async function handleMediaRequest(req, res, reqUrl, mediaType) {
+  const videoUrl = reqUrl.searchParams.get("url")?.trim();
+  const tabsParam = Number.parseInt(reqUrl.searchParams.get("tabs") || "2", 10);
+  const maxTabs = Number.isFinite(tabsParam) ? Math.max(1, Math.min(4, tabsParam)) : 2;
+  const workerUrls = getWorkerUrls();
+
+  if (!videoUrl) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ success: false, error: "Missing ?url=" }));
+  }
+
+  const t0 = Date.now();
+  try {
+    const cdnHost = await getRandomCdn();
+    const data = await getShortDownloadLinks(videoUrl, {
+      headless: true,
+      mediaType,
+      maxTabs,
+      tabsPerWorker: maxTabs,
+      workerUrls,
+    });
+    const elapsedSeconds = Number(((Date.now() - t0) / 1000).toFixed(1));
+
+    if (mediaType === "audio") {
+      const audioItem = data.formats[0] || null;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify(
+          {
+            success: Boolean(audioItem?.url),
+            mediaType: "audio",
+            sourceUrl: videoUrl,
+            cdnHost,
+            workersUsed: workerUrls.length > 1 ? workerUrls : ["self"],
+            elapsedSeconds,
+            title: data.title,
+            duration: data.duration,
+            audio: audioItem,
+            formats: data.formats,
+          },
+          null,
+          2
+        )
+      );
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify(
+        {
+          success: true,
+          mediaType,
+          sourceUrl: videoUrl,
+          cdnHost,
+          workersUsed: workerUrls.length > 1 ? workerUrls : ["self"],
+          elapsedSeconds,
+          ...data,
+        },
+        null,
+        2
+      )
+    );
+  } catch (err) {
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ success: false, error: err.message }));
   }
 }
 
 function startHttpServer(port) {
   let activeJob = false;
+  const workerUrls = getWorkerUrls();
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -354,21 +718,64 @@ function startHttpServer(port) {
         JSON.stringify({
           status: "ok",
           busy: activeJob,
-          endpoint: "/api/links?url=YOUTUBE_URL&tabs=2",
+          workersConfigured: workerUrls.length,
+          workers: workerUrls,
+          endpoints: {
+            all: "/api/links?url=YOUTUBE_URL",
+            audio: "/api/audio?url=YOUTUBE_URL",
+            video: "/api/video?url=YOUTUBE_URL",
+            workerExtract: "POST /api/worker/extract",
+          },
         })
       );
     }
 
-    if (reqUrl.pathname === "/api/links") {
-      const videoUrl = reqUrl.searchParams.get("url")?.trim();
-      const tabsParam = Number.parseInt(reqUrl.searchParams.get("tabs") || "2", 10);
-      const maxTabs = Number.isFinite(tabsParam) ? Math.max(1, Math.min(7, tabsParam)) : 2;
-
-      if (!videoUrl) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ success: false, error: "Missing ?url=" }));
+    if (reqUrl.pathname === "/api/worker/extract" && req.method === "POST") {
+      const secret = process.env.WORKER_SECRET || "";
+      if (secret && req.headers["x-worker-secret"] !== secret) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: false, error: "Unauthorized worker" }));
       }
 
+      if (activeJob) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: false, error: "Worker busy" }));
+      }
+
+      activeJob = true;
+      try {
+        const body = await readJsonBody(req);
+        const videoUrl = String(body.url || "").trim();
+        const indices = Array.isArray(body.indices) ? body.indices : [];
+        const maxTabs = Math.max(1, Math.min(4, Number(body.maxTabs) || 2));
+
+        if (!videoUrl || !indices.length) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          return res.end(
+            JSON.stringify({ success: false, error: "Provide url and indices[]" })
+          );
+        }
+
+        const data = await extractSpecificFormatIndices(videoUrl, indices, {
+          headless: true,
+          maxTabs,
+        });
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: true, ...data }, null, 2));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: false, error: err.message }));
+      } finally {
+        activeJob = false;
+      }
+    }
+
+    if (
+      reqUrl.pathname === "/api/links" ||
+      reqUrl.pathname === "/api/audio" ||
+      reqUrl.pathname === "/api/video"
+    ) {
       if (activeJob) {
         res.writeHead(429, { "Content-Type": "application/json" });
         return res.end(
@@ -377,34 +784,19 @@ function startHttpServer(port) {
       }
 
       activeJob = true;
-      const t0 = Date.now();
+      const mediaType =
+        reqUrl.pathname === "/api/audio"
+          ? "audio"
+          : reqUrl.pathname === "/api/video"
+          ? "video"
+          : "all";
+
       try {
-        const cdnHost = await getRandomCdn();
-        const data = await getShortDownloadLinks(videoUrl, {
-          headless: true,
-          maxTabs,
-        });
-        const elapsedSeconds = Number(((Date.now() - t0) / 1000).toFixed(1));
-        res.writeHead(200, { "Content-Type": "application/json" });
-        return res.end(
-          JSON.stringify(
-            {
-              success: true,
-              sourceUrl: videoUrl,
-              cdnHost,
-              elapsedSeconds,
-              ...data,
-            },
-            null,
-            2
-          )
-        );
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ success: false, error: err.message }));
+        await handleMediaRequest(req, res, reqUrl, mediaType);
       } finally {
         activeJob = false;
       }
+      return;
     }
 
     res.writeHead(404, { "Content-Type": "application/json" });
