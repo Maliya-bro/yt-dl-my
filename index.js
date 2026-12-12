@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
@@ -225,13 +226,13 @@ async function triggerFormatOnPage(page, context, workerPages, videoUrl, formatI
 }
 
 export async function getShortDownloadLinks(videoUrl, options = {}) {
+  const isServerEnv = Boolean(process.env.PORT || process.env.RAILWAY_ENVIRONMENT);
   const headless =
     typeof options.headless === "boolean"
       ? options.headless
-      : process.env.HEADLESS === "true";
+      : isServerEnv || process.env.HEADLESS === "true";
 
-  // Default 7 tabs open වෙන විදිහට
-  const maxTabs = Math.max(1, Number(options.maxTabs) || 7);
+  const maxTabs = Math.max(1, Math.min(7, Number(options.maxTabs) || (isServerEnv ? 2 : 7)));
   const executablePath = findLocalChromePath();
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-parallel-"));
 
@@ -241,6 +242,8 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
       "--disable-blink-features=AutomationControlled",
       "--no-sandbox",
       "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--renderer-process-limit=2",
     ],
   };
   if (executablePath) {
@@ -339,11 +342,87 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
   }
 }
 
+function startHttpServer(port) {
+  let activeJob = false;
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+    if (reqUrl.pathname === "/health" || reqUrl.pathname === "/") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          status: "ok",
+          busy: activeJob,
+          endpoint: "/api/links?url=YOUTUBE_URL&tabs=2",
+        })
+      );
+    }
+
+    if (reqUrl.pathname === "/api/links") {
+      const videoUrl = reqUrl.searchParams.get("url")?.trim();
+      const tabsParam = Number.parseInt(reqUrl.searchParams.get("tabs") || "2", 10);
+      const maxTabs = Number.isFinite(tabsParam) ? Math.max(1, Math.min(7, tabsParam)) : 2;
+
+      if (!videoUrl) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: false, error: "Missing ?url=" }));
+      }
+
+      if (activeJob) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({ success: false, error: "Another job is already running." })
+        );
+      }
+
+      activeJob = true;
+      const t0 = Date.now();
+      try {
+        const cdnHost = await getRandomCdn();
+        const data = await getShortDownloadLinks(videoUrl, {
+          headless: true,
+          maxTabs,
+        });
+        const elapsedSeconds = Number(((Date.now() - t0) / 1000).toFixed(1));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify(
+            {
+              success: true,
+              sourceUrl: videoUrl,
+              cdnHost,
+              elapsedSeconds,
+              ...data,
+            },
+            null,
+            2
+          )
+        );
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ success: false, error: err.message }));
+      } finally {
+        activeJob = false;
+      }
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ success: false, error: "Not found" }));
+  });
+
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`Server running on port ${port}`);
+  });
+}
+
 const currentFile = fileURLToPath(import.meta.url);
 const isDirectRun =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFile);
 
-if (isDirectRun) {
+if (process.env.PORT) {
+  startHttpServer(Number(process.env.PORT));
+} else if (isDirectRun) {
   const rl = readline.createInterface({ input, output });
   try {
     const args = process.argv.slice(2);
