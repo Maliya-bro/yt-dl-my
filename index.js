@@ -90,9 +90,9 @@ async function submitUrlAndWaitFormats(page, videoUrl) {
     .locator("input[type='search'], input[type='url'], #shorts-url, input")
     .first();
   await inputEl.waitFor({ state: "visible" });
-  await inputEl.click();
-  await inputEl.fill("");
-  await inputEl.pressSequentially(videoUrl, { delay: 10 });
+  await inputEl.fill(videoUrl);
+  await inputEl.dispatchEvent("input");
+  await inputEl.dispatchEvent("change");
 
   const actionBtn = page
     .locator("button:has-text('Download'), button:has-text('Fetch'), button[type='submit']")
@@ -105,7 +105,7 @@ async function submitUrlAndWaitFormats(page, videoUrl) {
     await inputEl.press("Enter");
   }
 
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(800);
   if (!infoReceived && !page.isClosed()) {
     await inputEl.press("Enter");
   }
@@ -114,14 +114,14 @@ async function submitUrlAndWaitFormats(page, videoUrl) {
   while (!page.isClosed() && Date.now() - start < 20000) {
     const count = await page.locator("#downloadSection fieldset label").count();
     if (count > 0) break;
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(200);
   }
 
   if (page.isClosed()) {
     throw new Error("Page closed while waiting for formats.");
   }
 
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(250);
 
   return await page.evaluate(() => {
     const h2 = document.querySelector("#downloadSection h2");
@@ -166,7 +166,7 @@ async function ensureFormatListVisible(page, videoUrl) {
 
   if (await resetBtn.count()) {
     await resetBtn.click({ force: true }).catch(() => {});
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(300);
   }
 
   if (await target.isVisible().catch(() => false)) {
@@ -197,14 +197,14 @@ async function triggerFormatOnPage(page, context, workerPages, videoUrl, formatI
   const targetLabel = page.locator("#downloadSection fieldset label").nth(formatIndex);
   await targetLabel.waitFor({ state: "visible", timeout: 15000 });
   await targetLabel.click({ force: true });
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(150);
 
   const getLinkBtn = page
     .locator("#downloadSection button:has-text('Get Link'), #downloadSection button")
     .first();
   await getLinkBtn.click({ force: true });
 
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(350);
   await closeAdTabs(context, workerPages);
 
   const startDl = Date.now();
@@ -232,7 +232,7 @@ async function triggerFormatOnPage(page, context, workerPages, videoUrl, formatI
       return { url: null, error: domResult.alertText };
     }
 
-    await page.waitForTimeout(400);
+    await page.waitForTimeout(250);
   }
 
   return {
@@ -264,7 +264,7 @@ async function launchBrowserContext(headless) {
 
   context.on("page", async (newPage) => {
     try {
-      await newPage.waitForTimeout(150);
+      await newPage.waitForTimeout(100);
       if (!workerPages.includes(newPage) && !newPage.isClosed()) {
         await newPage.close();
       }
@@ -384,6 +384,45 @@ export async function extractSpecificFormatIndices(videoUrl, targetIndices, opti
   }
 }
 
+async function fetchMetadataFromFirstWorkerOrLocal(videoUrl, workerUrls, secret) {
+  // පළවෙනි worker එකෙන් dummy/empty indices call එකක් නැතුව, worker එකක් respond කරනවද බලන්න:
+  // දැනට තියෙන workers වල /api/worker/extract එකට indices: [0] යැව්වම title/duration/formats එනවා;
+  // නැත්නම් local fetchFormatsMetadata fallback වෙනවා.
+  const firstWorker = workerUrls[0];
+  try {
+    const resp = await fetch(`${firstWorker}/api/worker/extract`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(secret ? { "x-worker-secret": secret } : {}),
+      },
+      body: JSON.stringify({
+        url: videoUrl,
+        indices: [0],
+        maxTabs: 1,
+      }),
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      if (json?.success && json.title) {
+        return {
+          title: json.title,
+          duration: json.duration || "",
+          firstItem: json.formats?.[0] || null,
+        };
+      }
+    }
+  } catch {}
+
+  const localMeta = await fetchFormatsMetadata(videoUrl, { headless: true });
+  return {
+    title: localMeta.title,
+    duration: localMeta.duration || "",
+    options: localMeta.options || [],
+    firstItem: null,
+  };
+}
+
 /**
  * mediaType: "all" | "audio" | "video"
  */
@@ -399,16 +438,11 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
   const workerUrls = Array.isArray(options.workerUrls) ? options.workerUrls : getWorkerUrls();
   const tabsPerWorker = Math.max(1, Math.min(4, Number(options.tabsPerWorker) || 2));
 
-  // Audio විතරක් නම් 1 tab ඇති; Video විතරක් නම් maxTabs (default 2)
   const effectiveTabs = mediaType === "audio" ? 1 : maxTabs;
   const effectiveTabsPerWorker = mediaType === "audio" ? 1 : tabsPerWorker;
 
-  // Multi-server mode: WORKER_URLS තියෙනකොට selected indices ටික workers අතරේ බෙදා දීම
-  if (workerUrls.length > 1) {
-    if (typeof options.onStatus === "function") {
-      options.onStatus(`Fetching metadata & distributing (${mediaType}) across ${workerUrls.length} servers...`);
-    }
-
+  if (workerUrls.length > 0) {
+    const secret = process.env.WORKER_SECRET || "";
     const meta = await fetchFormatsMetadata(videoUrl, { headless: true });
     if (!meta.options.length) {
       throw new Error("Quality options hamu une na.");
@@ -429,7 +463,6 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
     const chunks = splitIntoChunks(targetIndices, activeWorkersCount);
     const resultsByIndex = new Map();
     const failedIndices = [];
-    const secret = process.env.WORKER_SECRET || "";
 
     await Promise.all(
       chunks.map(async (chunkIndices, i) => {
@@ -492,9 +525,6 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
     });
 
     if (missingUnique.length > 0) {
-      if (typeof options.onStatus === "function") {
-        options.onStatus(`Fallback extracting ${missingUnique.length} remaining formats locally...`);
-      }
       const fallbackData = await extractSpecificFormatIndices(videoUrl, missingUnique, {
         headless: true,
         maxTabs: effectiveTabsPerWorker,
@@ -536,10 +566,6 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
     firstPage.setDefaultTimeout(25000);
     workerPages.push(firstPage);
 
-    if (typeof options.onStatus === "function") {
-      options.onStatus("Fetching video formats on tab 1...");
-    }
-
     const baseInfo = await submitUrlAndWaitFormats(firstPage, videoUrl);
     if (!baseInfo.options.length) {
       throw new Error("Quality options hamu une na.");
@@ -557,12 +583,6 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
 
     const totalTargets = targetOptions.length;
     const tabsToOpen = Math.min(effectiveTabs, totalTargets);
-
-    if (typeof options.onStatus === "function") {
-      options.onStatus(
-        `Found ${totalTargets} ${mediaType} format(s). Opening ${tabsToOpen} parallel tab(s)...`
-      );
-    }
 
     while (workerPages.length < tabsToOpen) {
       const p = await context.newPage();
@@ -586,10 +606,6 @@ export async function getShortDownloadLinks(videoUrl, options = {}) {
 
         const opt = targetOptions[pos];
         const page = workerPages[t];
-
-        if (typeof options.onProgress === "function") {
-          options.onProgress(pos + 1, totalTargets, opt, t + 1);
-        }
 
         batch.push(
           triggerFormatOnPage(page, context, workerPages, videoUrl, opt.index).then((res) => {
@@ -670,7 +686,7 @@ async function handleMediaRequest(req, res, reqUrl, mediaType) {
             mediaType: "audio",
             sourceUrl: videoUrl,
             cdnHost,
-            workersUsed: workerUrls.length > 1 ? workerUrls : ["self"],
+            workersUsed: workerUrls.length > 0 ? workerUrls : ["self"],
             elapsedSeconds,
             title: data.title,
             duration: data.duration,
@@ -691,7 +707,7 @@ async function handleMediaRequest(req, res, reqUrl, mediaType) {
           mediaType,
           sourceUrl: videoUrl,
           cdnHost,
-          workersUsed: workerUrls.length > 1 ? workerUrls : ["self"],
+          workersUsed: workerUrls.length > 0 ? workerUrls : ["self"],
           elapsedSeconds,
           ...data,
         },
